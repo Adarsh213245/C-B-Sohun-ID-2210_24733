@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/*
+  DigitalBankingKYC (my simple BSc-level version)
+  ------------------------------------------------
+  What this does (in plain words):
+  - I keep a small on-chain registry for bank KYC.
+  - Only safe data goes on-chain (hashes/CIDs). No raw NID or documents.
+  - There are 4 roles: Manager, KYC Verifier, Banker, and normal user (Customer).
+  - Customer registers → Verifier approves → Customer gives consent → Banker logs a service.
+  - I also added pause/unpause so the Manager can stop writes in an emergency.
+*/
+
+contract DigitalBankingKYC {
+    // === Roles I will use in this demo ===
+    // NONE means no special power. Others are self-explanatory.
+    enum Role { NONE, MANAGER, KYC_VERIFIER, BANKER }
+
+    // === KYC status states ===
+    // Starts as NotSubmitted → Pending after register → Approved/Rejected by a verifier.
+    enum KycStatus { NotSubmitted, Pending, Approved, Rejected }
+
+    // This is the info I store for each customer.
+    // I keep only a hash (nidHash) and a reference string (dataCID). No personal data here.
+    struct Customer {
+        bytes32 nidHash;        // I store the hash of the NID for privacy (e.g., keccak256 of "NID-xxxx")
+        string  dataCID;        // Could be an IPFS CID or just a hash string of documents
+        KycStatus status;       // Current KYC state for this customer
+        address lastVerifier;   // Who last reviewed them (just for audit)
+        bool consent;           // Customer says “yes” or “no” for bankers to use their KYC
+        uint256 updatedAt;      // Timestamp of the last change
+    }
+
+    // I map every address to a role. Manager can update this.
+    mapping(address => Role) public roles;
+
+    // I map every address to its Customer record.
+    mapping(address => Customer) private customers;
+
+    // Simple global pause flag. If true, state-changing functions are blocked.
+    bool public paused;
+
+    // === Events (I emit these so there is an on-chain audit trail) ===
+    event RoleGranted(address indexed account, Role role);
+    event RoleRevoked(address indexed account, Role role);
+    event Paused(address indexed by);
+    event Unpaused(address indexed by);
+
+    event CustomerRegistered(address indexed customer, bytes32 nidHash, string dataCID);
+    event CustomerUpdated(address indexed customer, string newDataCID);
+    event ConsentSet(address indexed customer, bool consent);
+    event KycReviewed(address indexed customer, bool approved, string reason, address indexed verifier);
+    event ServiceUsed(address indexed banker, address indexed customer, string serviceName);
+
+    // === Reusable checks ===
+    modifier onlyRole(Role r) {
+        // I restrict access: only a specific role can call certain functions.
+        require(roles[msg.sender] == r, "Access denied: wrong role");
+        _;
+    }
+
+    modifier notPaused() {
+        // Block writes when paused (Manager can toggle).
+        require(!paused, "Contract is paused");
+        _;
+    }
+
+    // === Constructor ===
+    constructor() {
+        // The person who deploys becomes the Manager by default.
+        roles[msg.sender] = Role.MANAGER;
+        emit RoleGranted(msg.sender, Role.MANAGER);
+    }
+
+    // === Admin (Manager) functions ===
+    function grantRole(address account, Role role_) external onlyRole(Role.MANAGER) {
+        // I don’t allow zero address to avoid mistakes.
+        require(account != address(0), "Zero address");
+        roles[account] = role_;
+        emit RoleGranted(account, role_);
+    }
+
+    function revokeRole(address account) external onlyRole(Role.MANAGER) {
+        // Just set the role back to NONE and emit an event.
+        Role prev = roles[account];
+        roles[account] = Role.NONE;
+        emit RoleRevoked(account, prev);
+    }
+
+    function pause() external onlyRole(Role.MANAGER) {
+        paused = true;
+        emit Paused(msg.sender);
+    }
+
+    function unpause() external onlyRole(Role.MANAGER) {
+        paused = false;
+        emit Unpaused(msg.sender);
+    }
+
+    // === Customer functions ===
+
+    /*
+      registerCustomer
+      ----------------
+      What I do here:
+      - Customer calls this once to submit their KYC data (safe versions).
+      - I set status to Pending so a verifier can look at it.
+      - I require both fields to be filled and that they haven't registered before.
+    */
+    function registerCustomer(bytes32 nidHash, string calldata dataCID) external notPaused {
+        Customer storage c = customers[msg.sender];
+
+        require(c.status == KycStatus.NotSubmitted, "Already registered");
+        require(nidHash != bytes32(0), "nidHash required");        // must pass a real hash
+        require(bytes(dataCID).length > 0, "dataCID required");     // must pass some reference string
+
+        customers[msg.sender] = Customer({
+            nidHash: nidHash,
+            dataCID: dataCID,
+            status: KycStatus.Pending,
+            lastVerifier: address(0),
+            consent: false,           // I start with consent = false; user must opt-in
+            updatedAt: block.timestamp
+        });
+
+        emit CustomerRegistered(msg.sender, nidHash, dataCID);
+    }
+
+    /*
+      updateDataCID
+      -------------
+      If a customer changes their documents, they can update the dataCID.
+      I move the status back to Pending because a verifier should re-check it.
+    */
+    function updateDataCID(string calldata newCID) external notPaused {
+        Customer storage c = customers[msg.sender];
+        require(c.status != KycStatus.NotSubmitted, "Not registered");
+        require(bytes(newCID).length > 0, "newCID required");
+
+        c.dataCID = newCID;
+        c.status = KycStatus.Pending;           // needs a fresh review
+        c.updatedAt = block.timestamp;
+
+        emit CustomerUpdated(msg.sender, newCID);
+    }
+
+    /*
+      setConsent
+      ----------
+      Customer can allow or revoke banker access to their approved KYC.
+      (Bankers will be blocked if consent is false.)
+    */
+    function setConsent(bool allow) external notPaused {
+        Customer storage c = customers[msg.sender];
+        require(c.status != KycStatus.NotSubmitted, "Not registered");
+
+        c.consent = allow;
+        c.updatedAt = block.timestamp;
+
+        emit ConsentSet(msg.sender, allow);
+    }
+
+    // === KYC Verifier functions ===
+
+    /*
+      reviewKYC
+      ---------
+      Only a KYC_VERIFIER can call this.
+      If approve=true → status becomes Approved, else Rejected.
+      I keep who reviewed and why (reason string) for transparency.
+    */
+    function reviewKYC(address customerAddr, bool approve, string calldata reason)
+        external
+        notPaused
+        onlyRole(Role.KYC_VERIFIER)
+    {
+        Customer storage c = customers[customerAddr];
+        require(c.status == KycStatus.Pending, "KYC not pending");
+
+        c.status = approve ? KycStatus.Approved : KycStatus.Rejected;
+        c.lastVerifier = msg.sender;
+        c.updatedAt = block.timestamp;
+
+        emit KycReviewed(customerAddr, approve, reason, msg.sender);
+    }
+
+    // === Banker functions ===
+
+    /*
+      recordServiceUse
+      ----------------
+      Banker logs a service used for a specific customer.
+      I enforce two checks:
+        1) KYC must be Approved.
+        2) Customer must have given consent.
+      This writes only an event (clean audit trail). If I wanted counters,
+      I could add a mapping for counts, but events are enough for this demo.
+    */
+    function recordServiceUse(address customerAddr, string calldata serviceName)
+        external
+        notPaused
+        onlyRole(Role.BANKER)
+    {
+        Customer storage c = customers[customerAddr];
+        require(c.status == KycStatus.Approved, "KYC not approved");
+        require(c.consent, "Customer consent not granted");
+        require(bytes(serviceName).length > 0, "serviceName required");
+
+        emit ServiceUsed(msg.sender, customerAddr, serviceName);
+    }
+
+    // === Read-only helpers (anyone can call) ===
+
+    /*
+      getCustomer
+      -----------
+      View the public-safe details of a customer record.
+      (Again, this contains only hashes/CIDs and states — no personal data.)
+    */
+    function getCustomer(address customerAddr)
+        external
+        view
+        returns (
+            bytes32 nidHash,
+            string memory dataCID,
+            KycStatus status,
+            address lastVerifier,
+            bool consent,
+            uint256 updatedAt
+        )
+    {
+        Customer storage c = customers[customerAddr];
+        return (c.nidHash, c.dataCID, c.status, c.lastVerifier, c.consent, c.updatedAt);
+    }
+
+    /*
+      hashString
+      ----------
+      Tiny helper I added so I can demo hashing in Remix.
+      Example:
+        - Input: "NID-123456-7890"
+        - Output: bytes32 hash
+      In real life, I'd hash off-chain before calling registerCustomer.
+    */
+    function hashString(string calldata s) external pure returns (bytes32) {
+        return keccak256(abi.encodePacked(s));
+    }
+}
